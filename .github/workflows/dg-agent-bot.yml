@@ -1,0 +1,102 @@
+name: dg-agent-bot
+# Installed by /onboard-agent-repo: the only dg-agent-bot file in this repo. It forwards two kinds
+# of event to the dg-agent-bot hub (discoverygarden/agent-pipeline) and decides nothing:
+#
+#   fire   a just-added lane label (<lane>:<login>) on an issue or PR. The hub's fire.yml re-reads
+#          the label, who added it and this repo's entry in the hub's registry, then fires that
+#          person's routine.
+#   hold   a PR opened, reopened, pushed, (un)labelled or made ready, or a review submitted or
+#          dismissed. The hub's hold.yml writes the `agent-hold` check as the dg-agent-bot App,
+#          from live state:
+#            - a PR not authored by dg-agent-bot[bot]: success
+#            - a bot PR: success only when a person (not a bot, not a lane) with write access has
+#              an APPROVED review on the current head; the hub then removes ci:hold. Otherwise in
+#              progress ("Held for review").
+#
+# This file holds no logic and no bot credential. It carries only the narrow dg-agent-dispatch
+# App, which can do nothing but send a repository_dispatch to the hub; the hub re-reads GitHub
+# before it fires or writes anything, so a forged or replayed dispatch changes nothing. The job
+# filters below only save runs: the hub applies the same rules again.
+#
+# The org ruleset requires `agent-hold` from the dg-agent-bot App only (integration_id), so a
+# commit status or a check from anyone else doesn't count, and a PR that edits this file can at
+# worst fail to ask, which leaves the check pending: blocked, never wrongly passed.
+#
+# pull_request_target (labels and PR events), not pull_request: it runs this file from the
+# default branch (a PR can't edit what forwards its own events) and it gets the secret for
+# same-repo and fork PRs alike. It never checks out PR code. pull_request_review has no _target
+# form, so that trigger runs the PR's own copy of this file; that is safe for the reason above.
+# Dependabot runs get the secret only if it is also stored as a Dependabot secret, and fork PRs'
+# review runs get no secret at all; the hub's watchdog runs hold.yml every 30 minutes for any open
+# PR whose head has no agent-hold check yet.
+#
+# Each job has its own `if`, and only `hold` is grouped per PR (a newer event for the same PR
+# cancels the older ask), so a burst of hold events never cancels a label's fire.
+on:
+  issues:
+    types: [labeled]
+  pull_request_target:
+    types: [opened, reopened, synchronize, labeled, unlabeled, ready_for_review]
+  pull_request_review:
+    types: [submitted, dismissed]
+permissions: {}
+jobs:
+  fire:
+    if: >-
+      github.event.action == 'labeled' &&
+      (github.event_name == 'issues' || github.event_name == 'pull_request_target') &&
+      (startsWith(github.event.label.name, 'implementation:') ||
+       startsWith(github.event.label.name, 'reconcile:') ||
+       startsWith(github.event.label.name, 'review:') ||
+       startsWith(github.event.label.name, 'verify:') ||
+       startsWith(github.event.label.name, 'investigate:')) &&
+      !endsWith(github.event.label.name, ':skip') &&
+      !endsWith(github.event.label.name, ':waived')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.DG_DISPATCH_APP_ID }}
+          private-key: ${{ secrets.DG_DISPATCH_PRIVATE_KEY }}
+          owner: discoverygarden
+          repositories: agent-pipeline
+      - name: Forward the label to the hub
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          KIND: ${{ github.event_name == 'issues' && 'issue' || 'pr' }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          LABEL: ${{ github.event.label.name }}
+          SENDER: ${{ github.event.sender.login }}
+        run: |
+          jq -n --arg repo "$REPO" --arg kind "$KIND" --arg number "$NUMBER" \
+                --arg label "$LABEL" --arg sender "$SENDER" \
+            '{event_type: "fire", client_payload: {repo: $repo, kind: $kind, number: $number, label: $label, sender: $sender}}' |
+            gh api -X POST repos/discoverygarden/agent-pipeline/dispatches --input -
+
+  hold:
+    if: github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: dg-agent-bot-hold-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ secrets.DG_DISPATCH_APP_ID }}
+          private-key: ${{ secrets.DG_DISPATCH_PRIVATE_KEY }}
+          owner: discoverygarden
+          repositories: agent-pipeline
+      - name: Ask the hub for the agent-hold check
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          jq -n --arg repo "$REPO" --arg pr "$PR" \
+            '{event_type: "hold", client_payload: {repo: $repo, pr: $pr}}' |
+            gh api -X POST repos/discoverygarden/agent-pipeline/dispatches --input -
