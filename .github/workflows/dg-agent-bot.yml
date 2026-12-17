@@ -5,10 +5,13 @@ name: dg-agent-bot
 #   fire   a just-added lane label (<lane>:<login>) on an issue or PR. The hub's fire.yml re-reads
 #          the label, who added it and this repo's entry in the hub's registry, then fires that
 #          person's routine.
-#   hold   a PR opened, reopened, pushed, (un)labelled or made ready, or a review submitted or
-#          dismissed. The hub's hold.yml writes the `agent-hold` check as the dg-agent-bot App,
-#          from live state:
-#            - a PR not authored by dg-agent-bot[bot]: success
+#   hold   a dg-agent-bot[bot] PR opened, reopened, pushed, (un)labelled or made ready, or a
+#          review submitted or dismissed on one; any other PR only when it is opened, reopened or
+#          pushed (a new head). The hub's hold.yml writes the `agent-hold` check as the
+#          dg-agent-bot App, from live state:
+#            - a PR not authored by dg-agent-bot[bot]: success. Its labels and reviews can't
+#              change that, so only a new head needs a new check; asking on every label and
+#              review was most of the hub's Actions bill (image-updater and Violinist PRs).
 #            - a bot PR: success only when a person (not a bot, not a lane) with write access has
 #              an APPROVED review on the current head; the hub then removes ci:hold. Otherwise in
 #              progress ("Held for review").
@@ -77,7 +80,10 @@ jobs:
             gh api -X POST repos/discoverygarden/agent-pipeline/dispatches --input -
 
   hold:
-    if: github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review'
+    if: >-
+      (github.event_name == 'pull_request_target' || github.event_name == 'pull_request_review') &&
+      (github.event.pull_request.user.login == 'dg-agent-bot[bot]' ||
+       contains(fromJSON('["opened", "reopened", "synchronize"]'), github.event.action))
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
